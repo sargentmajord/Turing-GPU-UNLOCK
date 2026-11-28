@@ -25,21 +25,20 @@ static BOOLEAN LogFault;
 
 typedef struct { const char *name; CHAR16 *file; UINTN size; const char *hash; } ASSET_SPEC;
 /* Sizes/hashes from firmware-tools/artifacts-610.43.03.json, nlzy/turing-unlock's
- * own pinned manifest - not guessed. Three sizes (marked 0, below) are not pinned
- * anywhere: extract_boot_assets.py builds those three blobs from parsed NVIDIA
- * driver source text at generation time, so their exact byte count is a property
- * of actually running that generator against the real downloaded NVIDIA package,
- * not a fixed a priori constant. Getting a size wrong here only makes a correctly
- * generated file fail Metadata()'s exact-size check and refuse to load - a safe
- * failure, not a dangerous one - but 0 must still be replaced with the real
- * number (by running the generator once and reading its output) before this
- * actually works, not guessed at either. */
+ * own pinned manifest - not guessed. Three sizes (booter_load/gsp_boot/gsp_boot_desc)
+ * are not in that manifest: extract_boot_assets.py derives those blobs from NVIDIA's
+ * generated source text. They were 0 placeholders up to run02, which meant
+ * Metadata()'s exact-size check could never pass. Filled 2026-11-28 (run03) by
+ * actually running extract_boot_assets.py against the pinned
+ * NVIDIA-kernel-module-source-610.43.03.tar.xz (archive sha256 matched the pin) and
+ * reading the output files: 59224, 4096 and 76 bytes, each output's sha256 equal to
+ * the pinned hash below. 4096 and 76 are also asserted by the generator itself. */
 static const ASSET_SPEC Specs[] = {
- {"turing-unlock/610.43.03/booter_load_tu102.bin", L"ASSETS\\booter_load_tu102.bin", 0 /* TODO: run extract_boot_assets.py, fill in */, "51507de61777cf46f3703a084cdfa896c21f6bc0c8af8f245bd09b2e9c49bf54"},
+ {"turing-unlock/610.43.03/booter_load_tu102.bin", L"ASSETS\\booter_load_tu102.bin", 59224, "51507de61777cf46f3703a084cdfa896c21f6bc0c8af8f245bd09b2e9c49bf54"},
  {"turing-unlock/610.43.03/v67-tu102-610.43.03.bin", L"ASSETS\\v67-tu102-610.43.03.bin", 64000, "b0ec90294d1de3c67e024631c0a11000f281470d76eed806fc24c66b7fd1ef41"},
  {"turing-unlock/610.43.03/gsp_tu10x.bin", L"ASSETS\\gsp_tu10x.bin", 29352832, "73065619db9ec921d19fc4e519dd04d91a9199b525eaca9b257b89fb8c5ec52c"},
- {"turing-unlock/610.43.03/gsp_boot_tu102.bin", L"ASSETS\\gsp_boot_tu102.bin", 0 /* TODO: run extract_boot_assets.py, fill in */, "8765694cd38beaa4e2b8b1b83a31fb7aee6cb9d8b7c6bc7a86e6d931a3a056c2"},
- {"turing-unlock/610.43.03/gsp_boot_desc_tu102.bin", L"ASSETS\\gsp_boot_desc_tu102.bin", 0 /* TODO: run extract_boot_assets.py, fill in */, "9e7cca2cfdc5ce601b0adba39967850046108df6c2d23fff95578ca3f0ccbe01"},
+ {"turing-unlock/610.43.03/gsp_boot_tu102.bin", L"ASSETS\\gsp_boot_tu102.bin", 4096, "8765694cd38beaa4e2b8b1b83a31fb7aee6cb9d8b7c6bc7a86e6d931a3a056c2"},
+ {"turing-unlock/610.43.03/gsp_boot_desc_tu102.bin", L"ASSETS\\gsp_boot_desc_tu102.bin", 76, "9e7cca2cfdc5ce601b0adba39967850046108df6c2d23fff95578ca3f0ccbe01"},
  {"turing-unlock/610.43.03/sec2_bl_tu102.bin", L"ASSETS\\sec2_bl_tu102.bin", 768, "f21f1cfbb8fffa8067685314367fc4c50f3f84dd99eda7c19db4292d9269b9d9"}
 };
 #define GU_ASSET_COUNT 6
@@ -89,52 +88,74 @@ static EFI_STATUS Metadata(EFI_FILE_PROTOCOL *File, BOOLEAN Directory, UINTN Exp
     (!Directory && data.info.FileSize != Expected)) return EFI_COMPROMISED_DATA;
   return EFI_SUCCESS;
 }
+/* run03: every early GuIoOpen exit records which sub-step failed, so efi_main can print it on
+ * screen (there is no REPORT.TXT yet at that point). Up to run02 these exits were silent: the
+ * app returned to firmware with nothing on screen and nothing on the stick. */
+static const char *FailStep = "not-started";
+const char *GuIoFailStep(VOID) { return FailStep; }
+#define GU_IO_FAIL(StepText, Status) do { FailStep = (StepText); return (Status); } while (0)
 EFI_STATUS GuIoOpen(EFI_HANDLE Image, EFI_SYSTEM_TABLE *St) {
   Table = St; Root = Parent = Run = Report = NULL; LogFault = FALSE; memset(GuAssets, 0, sizeof(GuAssets));
+  FailStep = "loaded-image";
   EFI_LOADED_IMAGE_PROTOCOL *loaded = NULL; EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
   EFI_STATUS status = Table->BootServices->HandleProtocol(Image, &LoadedGuid, (VOID **)&loaded);
-  if (EFI_ERROR(status) || !loaded || !UsbPath(loaded->DeviceHandle)) return EFI_UNSUPPORTED;
+  if (EFI_ERROR(status) || !loaded) GU_IO_FAIL("loaded-image", EFI_UNSUPPORTED);
+  if (!UsbPath(loaded->DeviceHandle)) GU_IO_FAIL("usb-path (this app must be started from a USB stick)", EFI_UNSUPPORTED);
   status = Table->BootServices->HandleProtocol(loaded->DeviceHandle, &FsGuid, (VOID **)&fs);
-  if (EFI_ERROR(status) || !fs) return EFI_UNSUPPORTED;
-  status = fs->OpenVolume(fs, &Root); if (EFI_ERROR(status) || !Root) return EFI_DEVICE_ERROR;
+  if (EFI_ERROR(status) || !fs) GU_IO_FAIL("usb-filesystem", EFI_UNSUPPORTED);
+  status = fs->OpenVolume(fs, &Root); if (EFI_ERROR(status) || !Root) GU_IO_FAIL("open-volume", EFI_DEVICE_ERROR);
+  /* run03: created if absent. Up to run02 this opened without EFI_FILE_MODE_CREATE, the release
+   * never told the tester to make the folder, and a missing folder was a silent exit. The
+   * attribute goes in the Attributes parameter, not OpenMode (see PORTING-PLAN.md 2026-10-31 for
+   * the boot/ capture tool's own bug of exactly that kind). Metadata() below still refuses a
+   * plain FILE with this name. */
 #if defined(GU_EXPERIMENTAL_UNLOCK)
-  status = Root->Open(Root, &Parent, L"\\RTX2080TI-UNLOCK", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
+  status = Root->Open(Root, &Parent, L"\\RTX2080TI-UNLOCK", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, EFI_FILE_DIRECTORY);
 #else
-  status = Root->Open(Root, &Parent, L"\\RTX2080TI-PREFLIGHT", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
+  status = Root->Open(Root, &Parent, L"\\RTX2080TI-PREFLIGHT", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, EFI_FILE_DIRECTORY);
 #endif
-  if (EFI_ERROR(status) || !Parent) return EFI_NOT_FOUND;
-  status = Metadata(Parent, TRUE, 0); if (EFI_ERROR(status)) return status;
+  if (EFI_ERROR(status) || !Parent) GU_IO_FAIL("open-or-create-folder (stick read-only or not FAT?)", EFI_ERROR(status) ? status : EFI_NOT_FOUND);
+  status = Metadata(Parent, TRUE, 0); if (EFI_ERROR(status)) GU_IO_FAIL("folder-is-not-a-directory", status);
   for (UINTN slot = 0; slot < 100; slot++) {
     CHAR16 name[] = L"RUN00"; name[3] = (CHAR16)('0' + slot / 10); name[4] = (CHAR16)('0' + slot % 10);
     EFI_FILE_PROTOCOL *existing = NULL;
     status = Parent->Open(Parent, &existing, name, EFI_FILE_MODE_READ, 0);
     if (!EFI_ERROR(status)) {
-      if (!existing || EFI_ERROR(existing->Close(existing))) return EFI_DEVICE_ERROR; continue;
+      if (!existing || EFI_ERROR(existing->Close(existing))) GU_IO_FAIL("scan-run-folders", EFI_DEVICE_ERROR); continue;
     }
-    if (status != EFI_NOT_FOUND) return status;
+    if (status != EFI_NOT_FOUND) GU_IO_FAIL("scan-run-folders", status);
     status = Parent->Open(Parent, &Run, name, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, EFI_FILE_DIRECTORY);
-    if (EFI_ERROR(status) || !Run) return EFI_DEVICE_ERROR;
-    status = Metadata(Run, TRUE, 0); if (EFI_ERROR(status)) return status;
+    if (EFI_ERROR(status) || !Run) GU_IO_FAIL("create-run-folder", EFI_DEVICE_ERROR);
+    status = Metadata(Run, TRUE, 0); if (EFI_ERROR(status)) GU_IO_FAIL("run-folder-metadata", status);
     status = Run->Open(Run, &existing, L"REPORT.TXT", EFI_FILE_MODE_READ, 0);
-    if (!EFI_ERROR(status)) { if (existing) existing->Close(existing); return EFI_ALREADY_STARTED; }
-    if (status != EFI_NOT_FOUND) return status;
+    if (!EFI_ERROR(status)) { if (existing) existing->Close(existing); GU_IO_FAIL("report-already-exists", EFI_ALREADY_STARTED); }
+    if (status != EFI_NOT_FOUND) GU_IO_FAIL("check-report", status);
     status = Run->Open(Run, &Report, L"REPORT.TXT", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0);
-    if (EFI_ERROR(status) || !Report) return EFI_DEVICE_ERROR;
+    if (EFI_ERROR(status) || !Report) GU_IO_FAIL("create-report", EFI_DEVICE_ERROR);
+    FailStep = "write-report";
 #if defined(GU_EXPERIMENTAL_UNLOCK)
     GuLog("TURING RTX 2080 TI EXPERIMENTAL MANUAL UNLOCK\nRUN%02u\nManual U starts one hardware transaction; Esc or timeout cancels. Hardware success unverified - see PORTING-PLAN.md.\n", (unsigned)slot);
 #else
     GuLog("TURING RTX 2080 TI read-only cold-state preflight\nRUN%02u\nCannot arm: GPU writes, DMA, reset and driver release are blocked.\n", (unsigned)slot);
 #endif
-    return GuLogReady() ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+    if (!GuLogReady()) GU_IO_FAIL("write-report", EFI_DEVICE_ERROR);
+    FailStep = "none";
+    return EFI_SUCCESS;
   }
-  return EFI_VOLUME_FULL;
+  GU_IO_FAIL("all-100-RUNxx-folders-used (move them off the stick)", EFI_VOLUME_FULL);
 }
 EFI_STATUS GuLoadAssets(VOID) {
   for (UINTN i = 0; i < GU_ASSET_COUNT; i++) {
     EFI_FILE_PROTOCOL *file = NULL; const ASSET_SPEC *spec = &Specs[i];
     EFI_STATUS status = Parent->Open(Parent, &file, spec->file, EFI_FILE_MODE_READ, 0);
-    if (EFI_ERROR(status) || !file) return EFI_NOT_FOUND;
+    if (EFI_ERROR(status) || !file) {
+      GuLog("asset MISSING: %s (expected in the folder's ASSETS subfolder, bytes=%zu) open_status=%#llx\n",
+        spec->name, (size_t)spec->size, (unsigned long long)status);
+      return EFI_NOT_FOUND;
+    }
     status = Metadata(file, FALSE, spec->size);
+    if (EFI_ERROR(status)) GuLog("asset WRONG SIZE or not a file: %s expected bytes=%zu status=%#llx\n",
+      spec->name, (size_t)spec->size, (unsigned long long)status);
     UINT8 *data = NULL;
     if (!EFI_ERROR(status)) {
       data = GuAlloc(spec->size); if (!data) status = EFI_OUT_OF_RESOURCES;
@@ -145,7 +166,9 @@ EFI_STATUS GuLoadAssets(VOID) {
       if (!EFI_ERROR(status) && n != want) status = EFI_END_OF_FILE; done += n;
     }
     EFI_STATUS closed = file->Close(file); if (!EFI_ERROR(status)) status = closed;
-    if (!EFI_ERROR(status) && !GuHashMatches(data, spec->size, spec->hash)) status = EFI_CRC_ERROR;
+    if (!EFI_ERROR(status) && !GuHashMatches(data, spec->size, spec->hash)) {
+      status = EFI_CRC_ERROR; GuLog("asset WRONG SHA-256: %s expected=%s\n", spec->name, spec->hash);
+    }
     if (EFI_ERROR(status)) { GuFree(data); return status; }
     GuAssets[i].name = spec->name; GuAssets[i].firmware.data = data; GuAssets[i].firmware.size = spec->size;
     GuLog("asset verified: %s bytes=%zu sha256=%s\n", spec->name, (size_t)spec->size, spec->hash);

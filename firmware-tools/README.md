@@ -17,3 +17,18 @@ Nothing downloaded is executed or installed.
 Both scripts check every input and output against its pinned SHA-256 before
 writing anything. See
 [NOTICE.md](NOTICE.md) for provenance and licensing.
+
+## Tester route: `make_usb_assets.py` (added 2026-11-28, run03)
+
+The pinned CachyOS `nvidia-utils` URL above no longer serves the package (it
+returns a parked "Welcome to our server" HTML page, checked 2026-11-28), so
+`gsp_tu10x.bin` is now taken from NVIDIA's own driver installer instead; the
+extracted file's SHA-256 is identical to the manifest pin.
+
+`make_usb_assets.py <source.tar.xz> <NVIDIA-Linux-x86_64-610.43.03.run> <ASSETS dir>`
+verifies both downloads against their pinned SHA-256, runs
+`extract_boot_assets.py`'s own logic, extracts `gsp_tu10x.bin` from the `.run`,
+generates the V67 image, checks all six outputs against the sizes/hashes
+`internal-boot/unlock/app_io.c` enforces at boot, and only then writes them.
+Needs Python 3.14+ (built-in zstd) or a `zstd` executable on PATH.
+Verified by running on 2026-11-28: all six outputs matched.

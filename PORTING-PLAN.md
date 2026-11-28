@@ -920,3 +920,36 @@ silicon, by anyone, at any point in this project's history, only against a synth
 project's own prior entries already document as "not a real hardware oracle." Removing the per-machine
 capture requirement removes a validation *round-trip*; it does not supply the real-hardware validation
 that round-trip was, among other things, also standing in for.
+
+## run03: early exits made visible, asset sizes filled, release path re-checked (2026-11-28)
+
+Prompted by Cancretto's report (issue #2, 2026-11-23): the run02 experimental EFI "just sends me into BIOS".
+
+**Reproduced first, by running:** the unchanged release asset (`TURING2080TI-EXPERIMENTAL-run02.EFI`,
+sha256 294bfb5f..., rebuilt byte-identical from tag source + `profile_gen.py` on the run02 capture) booted in
+QEMU/OVMF from a USB FAT32 image with no `\RTX2080TI-UNLOCK` folder printed two generic lines, returned at
+once, and OVMF fell through to "No bootable option or device was found" - no folder, no REPORT.TXT.
+
+**Fixed (`app_io.c`, `app.c`, `app_io.h`):**
+- `GuIoOpen` creates `\RTX2080TI-UNLOCK` / `\RTX2080TI-PREFLIGHT` if absent (CREATE mode, EFI_FILE_DIRECTORY as
+  the attribute). `Metadata()` still refuses a plain file of that name (tested: shows `folder-is-not-a-directory`).
+- Every `GuIoOpen` exit records a sub-step (`usb-path`, `usb-filesystem`, `open-or-create-folder`, ...). When no
+  REPORT.TXT exists, `efi_main` prints stage, sub-step, status and its name on screen.
+- Every return to firmware now prints the stop stage/status and waits for a key, or 180 s, after all files and
+  protocols are closed. Halt paths unchanged. No check was removed or relaxed.
+- Asset loading logs which file is missing / wrong size / wrong hash.
+- The three 0-byte asset sizes are filled from actually running `extract_boot_assets.py` on the pinned NVIDIA
+  source archive: booter_load 59224, gsp_boot 4096, gsp_boot_desc 76 (hashes matched pins).
+- New `firmware-tools/make_usb_assets.py` for testers (see firmware-tools/README.md); CachyOS URL found dead.
+
+**Proven in QEMU/OVMF (no GPU):** folder created; RUN00/RUN01/RUN02 REPORT.TXT written; stop at `secure-boot`
+on OVMF without the SecureBoot variable, at `target` (no matching card) on secure-capable OVMF with SB off;
+non-USB boot shows `usb-path` on screen; preflight build behaves the same with its own folder.
+
+**Found by reading against real capture data (run02 DIAG00.TXT), not run:** the experimental path cannot pass
+the `ownership` stage on a machine where the target card drives a display. `DisplayCheck` requires the target
+to own a GOP; on run02's data that GOP lives on a child handle (0x78583b98) which the NVIDIA GOP driver opened
+BY_CHILD_CONTROLLER on the target controller. `GuFindReleaseOwner` deliberately refuses any child relationship
+("This release handles a single device driver only"), so it returns ACCESS_DENIED and the run stops at
+stage=ownership before ConfigCheck, asset loading, arming, or any GPU write. Not changed: making it pass means
+designing a safe release of a console-carrying GOP child, a safety decision, not a bug fix.

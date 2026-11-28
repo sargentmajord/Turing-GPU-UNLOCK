@@ -24,6 +24,7 @@
 #include "machine-profile.h"
 #include "ownership.h"
 #include "sha256.h"
+#include "format.h"
 #include "vendor/unlock.h"
 #include "vendor/gfw_eval.h"
 #include <Protocol/GraphicsOutput.h>
@@ -428,15 +429,57 @@ static EFI_STATUS Arm(VOID) {
  * real, which is the correct, safe behavior for code that has never compiled,
  * let alone run against real hardware: it should refuse to proceed, loudly,
  * rather than silently skip a check. ---- */
+/* ---- run03: make every stop visible. Up to run02 an early failure (before REPORT.TXT existed)
+ * printed at most one generic line and returned straight to firmware, which usually clears the
+ * screen or drops into setup - the tester saw nothing. Now the stage, sub-step and status are
+ * printed, and the app waits for a key (or a timeout) before it returns. The wait happens only
+ * on the return path, after every protocol/file has been closed and nothing is armed; the Halt()
+ * paths are unchanged (they never return). ---- */
+static const char *StatusName(EFI_STATUS S) {
+  switch (S) {
+    case EFI_SUCCESS: return "SUCCESS"; case EFI_UNSUPPORTED: return "UNSUPPORTED"; case EFI_NOT_FOUND: return "NOT_FOUND";
+    case EFI_ACCESS_DENIED: return "ACCESS_DENIED"; case EFI_NOT_READY: return "NOT_READY"; case EFI_DEVICE_ERROR: return "DEVICE_ERROR";
+    case EFI_WRITE_PROTECTED: return "WRITE_PROTECTED"; case EFI_VOLUME_FULL: return "VOLUME_FULL"; case EFI_ALREADY_STARTED: return "ALREADY_STARTED";
+    case EFI_SECURITY_VIOLATION: return "SECURITY_VIOLATION"; case EFI_CRC_ERROR: return "CRC_ERROR (hash mismatch)";
+    case EFI_COMPROMISED_DATA: return "COMPROMISED_DATA"; case EFI_ABORTED: return "ABORTED"; case EFI_TIMEOUT: return "TIMEOUT";
+    case EFI_OUT_OF_RESOURCES: return "OUT_OF_RESOURCES"; case EFI_END_OF_FILE: return "END_OF_FILE"; case EFI_MEDIA_CHANGED: return "MEDIA_CHANGED";
+    case EFI_NO_MEDIA: return "NO_MEDIA"; case EFI_VOLUME_CORRUPTED: return "VOLUME_CORRUPTED"; case EFI_INVALID_PARAMETER: return "INVALID_PARAMETER";
+    default: return "see UEFI spec status codes";
+  }
+}
+static VOID ConsolePrint(const char *Format, ...) {
+  char text[512]; va_list args; va_start(args, Format);
+  size_t n = GuFormatV(text, sizeof(text), Format, args); va_end(args);
+  GuConsole(n < sizeof(text) ? text : "(message too long)\n");
+}
+#define GU_PAUSE_SECONDS 180
+static VOID PauseBeforeReturn(VOID) {
+  ConsolePrint("\nPhotograph this screen if REPORT.TXT is missing. Press any key to return to firmware\n"
+    "(continues by itself after %u seconds).\n", (unsigned)GU_PAUSE_SECONDS);
+  EFI_SIMPLE_TEXT_INPUT_PROTOCOL *in = Table->ConIn;
+  if (in && in->Reset) in->Reset(in, FALSE); /* drop the boot-menu Enter still queued */
+  for (UINTN i = 0; i < GU_PAUSE_SECONDS * 10; i++) {
+    EFI_INPUT_KEY key;
+    if (in && in->ReadKeyStroke && !EFI_ERROR(in->ReadKeyStroke(in, &key))) return;
+    Table->BootServices->Stall(100000);
+  }
+}
 EFI_STATUS EFIAPI efi_main(EFI_HANDLE Image, EFI_SYSTEM_TABLE *St) {
   if (!St || !St->BootServices || !St->RuntimeServices) return EFI_INVALID_PARAMETER;
   Table = St; GuInit(St->BootServices, NULL); Gu.image = Image; Gu.display_check = DisplayCheck;
+  if (St->ConOut && St->ConOut->OutputString) St->ConOut->OutputString(St->ConOut,
+#if defined(GU_EXPERIMENTAL_UNLOCK)
+    L"Turing RTX 2080 Ti experimental unlock (run03) starting; log folder \\RTX2080TI-UNLOCK\r\n");
+#else
+    L"Turing RTX 2080 Ti read-only preflight (run03) starting; log folder \\RTX2080TI-PREFLIGHT\r\n");
+#endif
   Stage = "usb-log"; EFI_STATUS status = GuIoOpen(Image, St); BOOLEAN attempted = FALSE, release_attempted = FALSE;
   if (EFI_ERROR(status)) goto finish;
-  GuLogText("BUILD MODE: early-stage port, most checks are stubs - see PORTING-PLAN.md.\n");
+  GuLogText("BUILD MODE: run03 experimental port, hardware-untested; see RELEASE_NOTES_run03.md for where it is expected to stop.\n");
   UINT8 secure = 0xff; UINTN bytes = 1;
   Stage = "secure-boot";
   status = St->RuntimeServices->GetVariable(L"SecureBoot", &GlobalGuid, NULL, &bytes, &secure);
+  GuLog("SecureBoot variable: status=%#llx bytes=%zu value=%u (must read 0)\n", (unsigned long long)status, (size_t)bytes, (unsigned)secure);
   if (EFI_ERROR(status) || bytes != 1 || secure) { status = EFI_SECURITY_VIOLATION; goto finish; }
   status = Step(status); if (EFI_ERROR(status)) goto finish;
   Stage = "watchdog"; status = Step(Gu.bs->SetWatchdogTimer(0, 0, 0, NULL)); if (EFI_ERROR(status)) goto finish;
@@ -510,8 +553,11 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE Image, EFI_SYSTEM_TABLE *St) {
   if (release_attempted && (EFI_ERROR(status) || Gu.fault)) ReleaseHalt(status, attempted);
   if (attempted && !GuSafeToReturn()) Halt();
   Gu.armed = FALSE;
-  if (GuLogReady()) GuLog("FINAL status=%#llx stage=%s attempted=%u driver_release=%u clean=%u\n", (unsigned long long)status, Stage, attempted, (unsigned)release_attempted, GuSafeToReturn());
-  else GuConsole("Preflight or logging failed; no new attempt will start.\n");
+  EFI_STATUS stop_status = status; const char *stop_stage = Stage; BOOLEAN had_log = GuLogReady();
+  if (had_log) GuLog("FINAL status=%#llx (%s) stage=%s attempted=%u driver_release=%u clean=%u\n", (unsigned long long)status, StatusName(status), Stage, attempted, (unsigned)release_attempted, GuSafeToReturn());
+  else ConsolePrint("STOPPED before REPORT.TXT could be written: stage=%s step=%s status=%#llx (%s).\n"
+    "No GPU register was written. Preflight or logging failed; no new attempt will start.\n",
+    Stage, GuIoFailStep(), (unsigned long long)status, StatusName(status));
   if (!GuLogReady()) { status = EFI_DEVICE_ERROR; if (release_attempted) ReleaseHalt(status, attempted); if (Gu.started) Halt(); }
   if (attempted && !GuSafeToReturn()) Halt();
   EFI_STATUS closed = GuIoClose();
@@ -523,5 +569,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE Image, EFI_SYSTEM_TABLE *St) {
   GuReleaseAssets();
   if (!EFI_ERROR(status)) GuConsole("UEFI transaction completed and cleaned up. Returning to firmware; Windows validation is pending.\n");
   else GuConsole("Attempt cancelled or rejected. Returning without another attempt.\n");
+  ConsolePrint("Stopped at stage=%s status=%#llx (%s). %s\n", stop_stage, (unsigned long long)stop_status, StatusName(stop_status),
+    had_log ? "Details are in REPORT.TXT in the newest RUNxx folder on the stick." : "REPORT.TXT was not written.");
+  PauseBeforeReturn();
   return status;
 }
